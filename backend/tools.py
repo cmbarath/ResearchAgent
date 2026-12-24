@@ -131,6 +131,35 @@ def normalize_url(url: str) -> str:
     return u
 
 
+_TRACKING_QUERY_PARAMS = {
+    "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
+    "fbclid", "gclid", "mc_cid", "mc_eid", "ref_src",
+}
+
+
+def canonical_url_key(url: str) -> str:
+    """Computes a canonical key for safe URL deduplication without mutating security checks."""
+    clean = normalize_url(url)
+    if not clean:
+        return ""
+    try:
+        parsed = urlparse(clean)
+        scheme = parsed.scheme.lower()
+        netloc = parsed.netloc.lower()
+        path = parsed.path or "/"
+        if path != "/":
+            path = path.rstrip("/")
+        query_pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=False)
+        filtered_pairs = [
+            (k, v) for k, v in query_pairs if k.lower() not in _TRACKING_QUERY_PARAMS
+        ]
+        filtered_pairs.sort()
+        query = urllib.parse.urlencode(filtered_pairs)
+        return urllib.parse.urlunparse((scheme, netloc, path, "", query, ""))
+    except Exception:
+        return clean.lower()
+
+
 def validate_url(url: str) -> tuple[bool, Optional[str]]:
     """Validates that a URL is well-formed http/https and prevents SSRF."""
     if not url or not isinstance(url, str):
@@ -167,8 +196,30 @@ def validate_url(url: str) -> tuple[bool, Optional[str]]:
 
 
 # ---------------------------------------------------------
-# Query Reformulation Helper (DuckDuckGo only)
+# Query Reformulation & Source Ranking Helpers (DuckDuckGo only)
 # ---------------------------------------------------------
+
+class DuckDuckGoBlockedError(Exception):
+    """Raised when DuckDuckGo returns an anti-bot verification challenge or rate limit."""
+
+
+_STOPWORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does",
+    "explain", "find", "for", "from", "give", "how", "in", "is", "it", "me",
+    "of", "on", "or", "please", "search", "tell", "that", "the", "this",
+    "to", "what", "when", "where", "which", "who", "why", "with", "you",
+}
+
+_LOW_PRIORITY_DOMAINS = (
+    "pinterest.", "quora.com", "facebook.com", "instagram.com",
+    "tiktok.com", "answers.com", "ask.com",
+)
+
+_AUTHORITATIVE_DOMAINS = (
+    "arxiv.org", "acm.org", "ieee.org", "nature.com", "science.org",
+    "nih.gov", "github.com", "wikipedia.org",
+)
+
 
 def generate_ddg_reformulations(query: str) -> List[str]:
     """Generates up to 3 bounded search queries for zero/weak search results."""
@@ -187,17 +238,91 @@ def generate_ddg_reformulations(query: str) -> List[str]:
     if cleaned and cleaned.lower() != query.strip().lower() and cleaned not in candidates:
         candidates.append(cleaned)
 
-    # Attempt 3: Specific research-oriented expansion
+    # Attempt 3: Concise keyword expansion
     if "llm" in cleaned.lower():
         expanded = re.sub(r"\bllm\b", "large language models", cleaned, flags=re.IGNORECASE)
         if expanded not in candidates:
             candidates.append(expanded)
     else:
-        research_variant = f"{cleaned} research overview".strip()
-        if research_variant not in candidates:
-            candidates.append(research_variant)
+        core_tokens = [t for t in cleaned.split() if t.lower() not in _STOPWORDS]
+        concise = " ".join(core_tokens[:8]).strip()
+        if concise and concise.lower() != cleaned.lower() and concise not in candidates:
+            candidates.append(concise)
+        else:
+            research_variant = f"{cleaned} overview".strip()
+            if research_variant not in candidates:
+                candidates.append(research_variant)
 
     return candidates[:3]
+
+
+def score_search_result(query: str, item: Dict[str, str]) -> float:
+    """Scores a search result generically by source authority, official domain match, and query relevance."""
+    url = item.get("url", "")
+    title = item.get("title", "")
+    snippet = item.get("snippet", "")
+
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    path = (parsed.path or "").lower()
+    title_l = title.lower()
+    text_l = f"{title_l} {snippet.lower()} {path}"
+
+    raw_tokens = [t.lower() for t in re.findall(r"[a-zA-Z0-9]+", query) if len(t) >= 3]
+    query_tokens = [t for t in raw_tokens if t not in _STOPWORDS]
+    year_tokens = [t for t in query_tokens if re.fullmatch(r"20\d{2}", t)]
+
+    score = 0.0
+
+    # 1. Official company / entity domain match (generic token match against host)
+    host_base = re.sub(r"^www\.", "", host)
+    entity_tokens = [
+        t for t in query_tokens
+        if not re.fullmatch(r"20\d{2}", t)
+        and t not in {"latest", "newest", "recent", "current", "new", "models", "model", "developments", "updates", "launches", "today", "year"}
+    ]
+    if entity_tokens:
+        joined_two = [
+            f"{entity_tokens[i]}{entity_tokens[i + 1]}"
+            for i in range(len(entity_tokens) - 1)
+        ]
+        if any(pair in host_base.replace("-", "") for pair in joined_two):
+            score += 5.0
+        else:
+            host_matches = sum(1 for t in entity_tokens if len(t) >= 4 and t in host_base)
+            score += min(3.5, host_matches * 2.0)
+
+    # 2. Authoritative academic / government / documentation / press subdomains
+    if host.endswith((".gov", ".edu")) or any(auth in host for auth in _AUTHORITATIVE_DOMAINS):
+        score += 3.0
+    elif host.endswith(".org"):
+        score += 1.5
+
+    if host.startswith(("docs.", "developer.", "press.", "newsroom.", "research.", "blog.")):
+        score += 2.0
+
+    # 3. Official press release / launch / product / research signals
+    if any(kw in path or kw in title_l for kw in ("press", "newsroom", "announcement", "official", "launch", "release", "paper", "research")):
+        score += 1.5
+
+    # 4. Query term & year coverage
+    for tok in query_tokens:
+        if tok in text_l:
+            score += 0.5
+    for yr in year_tokens:
+        if yr in text_l or yr in url:
+            score += 1.0
+
+    # 5. De-prioritize low-signal social/Q&A aggregators
+    if any(low in host for low in _LOW_PRIORITY_DOMAINS):
+        score -= 2.5
+
+    return score
+
+
+def rank_search_results(query: str, results: List[Dict[str, str]]) -> List[Dict[str, str]]:
+    """Orders search results by generic source quality and relevance while preserving ties."""
+    return sorted(results, key=lambda item: score_search_result(query, item), reverse=True)
 
 
 # ---------------------------------------------------------
@@ -209,8 +334,24 @@ class ToolContext:
 
     def __init__(self):
         self.discovered_urls: Set[str] = set()
+        self.discovered_urls_ordered: List[str] = []
         self.fetched_urls: Set[str] = set()
+        self.attempted_fetch_urls: Set[str] = set()
         self.url_metadata: Dict[str, Dict[str, Any]] = {}
+        self._discovered_keys: Set[str] = set()
+        self._fetched_keys: Set[str] = set()
+        self._fetched_cache: Dict[str, Dict[str, Any]] = {}
+
+    @staticmethod
+    def _is_ddg_challenge(status_code: int, body: str) -> bool:
+        if status_code in (202, 403, 429):
+            return True
+        lowered = (body or "").lower()
+        return (
+            "bots use duckduckgo" in lowered
+            or "anomalydetectionblock" in lowered
+            or "complete the following challenge" in lowered
+        )
 
     def _execute_duckduckgo_query(self, query: str, max_results: int = 5) -> List[Dict[str, str]]:
         """Executes search strictly against DuckDuckGo HTML & Lite endpoints."""
@@ -219,16 +360,26 @@ class ToolContext:
         resp = hc.get("https://html.duckduckgo.com/html/", params={"q": query})
         if resp.status_code != 200:
             # Fallback to DuckDuckGo Lite endpoint
-            resp = hc.get("https://lite.duckduckgo.com/lite/", params={"q": query})
+            lite_resp = hc.get("https://lite.duckduckgo.com/lite/", params={"q": query})
+            if lite_resp.status_code == 200 and not self._is_ddg_challenge(lite_resp.status_code, lite_resp.text):
+                resp = lite_resp
+            elif self._is_ddg_challenge(resp.status_code, resp.text) or self._is_ddg_challenge(lite_resp.status_code, lite_resp.text):
+                raise DuckDuckGoBlockedError(
+                    f"DuckDuckGo returned HTTP {resp.status_code} (anti-bot verification challenge). Search is temporarily gated."
+                )
+            else:
+                return []
 
-        if resp.status_code != 200:
-            return []
+        if self._is_ddg_challenge(resp.status_code, resp.text):
+            raise DuckDuckGoBlockedError(
+                "DuckDuckGo returned an anti-bot verification challenge. Search is temporarily gated."
+            )
 
         soup = BeautifulSoup(resp.text, "html.parser")
-        results = []
-        seen_urls = set()
+        results: List[Dict[str, str]] = []
+        seen_keys: Set[str] = set()
 
-        # Parse standard DuckDuckGo HTML items
+        # Parse all standard DuckDuckGo HTML items before ranking
         items = soup.find_all("div", class_="result")
         if items:
             for result in items:
@@ -245,18 +396,17 @@ class ToolContext:
                 url = normalize_url(raw_href)
                 snippet = snippet_tag.get_text(strip=True) if snippet_tag else ""
 
-                # Result validation
+                # Result validation & deduplication
                 if not url or not url.startswith(("http://", "https://")):
                     continue
-                if "duckduckgo.com" in url or url in seen_urls:
+                key = canonical_url_key(url)
+                if "duckduckgo.com" in url or not key or key in seen_keys:
                     continue
                 if not title:
                     continue
 
-                seen_urls.add(url)
+                seen_keys.add(key)
                 results.append({"title": title, "url": url, "snippet": snippet})
-                if len(results) >= max_results:
-                    break
 
         # Fallback to DuckDuckGo Lite table format if HTML items empty
         if not results:
@@ -272,12 +422,13 @@ class ToolContext:
 
                 if not url or not url.startswith(("http://", "https://")):
                     continue
-                if "duckduckgo.com" in url or url in seen_urls:
+                key = canonical_url_key(url)
+                if "duckduckgo.com" in url or not key or key in seen_keys:
                     continue
                 if not title:
                     continue
 
-                seen_urls.add(url)
+                seen_keys.add(key)
                 snippet = ""
                 tr = link.find_parent("tr")
                 if tr:
@@ -285,10 +436,9 @@ class ToolContext:
                     if next_tr:
                         snippet = next_tr.get_text(strip=True)
                 results.append({"title": title, "url": url, "snippet": snippet})
-                if len(results) >= max_results:
-                    break
 
-        return results
+        ranked = rank_search_results(query, results)
+        return ranked[:max_results]
 
     def web_search(self, query: str, max_results: int = 5) -> Dict[str, Any]:
         """Search the web for relevant information using DuckDuckGo only.
@@ -326,7 +476,11 @@ class ToolContext:
 
             for item in structured_results:
                 url = item["url"]
-                self.discovered_urls.add(url)
+                key = canonical_url_key(url)
+                if key not in self._discovered_keys:
+                    self._discovered_keys.add(key)
+                    self.discovered_urls.add(url)
+                    self.discovered_urls_ordered.append(url)
                 self.url_metadata[url] = {
                     "title": item["title"],
                     "snippet": item["snippet"],
@@ -348,6 +502,14 @@ class ToolContext:
                 "count": len(structured_results),
                 "summary": summary,
                 "results": structured_results,
+            }
+        except DuckDuckGoBlockedError as e:
+            return {
+                "success": False,
+                "blocked": True,
+                "query": query,
+                "error": str(e),
+                "results": [],
             }
         except Exception as e:
             return {
@@ -376,6 +538,13 @@ class ToolContext:
                 "error": f"URL validation failed: {err}",
             }
 
+        self.attempted_fetch_urls.add(url)
+        canon = canonical_url_key(url)
+        if canon in self._fetched_cache:
+            cached = dict(self._fetched_cache[canon])
+            cached["deduplicated"] = True
+            return cached
+
         headers = {
             "User-Agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -393,6 +562,17 @@ class ToolContext:
             ) as client:
                 response = client.get(url)
 
+            # Re-validate final URL after redirects to guard against redirect SSRF
+            final_url = str(getattr(response, "url", "") or url)
+            if final_url:
+                redir_ok, redir_err = validate_url(final_url)
+                if not redir_ok:
+                    return {
+                        "success": False,
+                        "url": url,
+                        "error": f"Redirect target blocked by URL validation: {redir_err}",
+                    }
+
             if response.status_code >= 400:
                 return {
                     "success": False,
@@ -406,6 +586,14 @@ class ToolContext:
                     "success": False,
                     "url": url,
                     "error": f"Unsupported content type: {content_type}",
+                }
+
+            raw_bytes = getattr(response, "content", None)
+            if isinstance(raw_bytes, (bytes, bytearray)) and len(raw_bytes) > 2_000_000:
+                return {
+                    "success": False,
+                    "url": url,
+                    "error": "Page size exceeds 2 MB safety limit",
                 }
 
             html = response.text
@@ -443,12 +631,13 @@ class ToolContext:
 
             # Register as successfully fetched URL
             self.fetched_urls.add(url)
+            self._fetched_keys.add(canon)
             self.url_metadata[url] = {
                 "title": page_title or url,
                 "content_preview": clean_text[:200],
             }
 
-            return {
+            result_payload = {
                 "success": True,
                 "url": url,
                 "title": page_title,
@@ -457,6 +646,8 @@ class ToolContext:
                 "truncated": truncated,
                 "summary": f"Page fetched successfully ({len(clean_text)} chars): {page_title or url}",
             }
+            self._fetched_cache[canon] = dict(result_payload)
+            return result_payload
 
         except httpx.TimeoutException:
             return {

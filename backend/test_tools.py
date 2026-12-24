@@ -1,5 +1,15 @@
+from unittest.mock import patch
 import pytest
-from tools import safe_calculate, validate_url, normalize_url, generate_ddg_reformulations, ToolContext
+from tools import (
+    safe_calculate,
+    validate_url,
+    normalize_url,
+    canonical_url_key,
+    generate_ddg_reformulations,
+    rank_search_results,
+    DuckDuckGoBlockedError,
+    ToolContext,
+)
 
 def test_safe_calculate_basic_operations():
     # Addition, multiplication, parenthesis
@@ -114,6 +124,131 @@ def test_tool_context_discovered_and_fetched_tracking():
     assert "https://example.com/test" in ctx.discovered_urls
     assert "https://example.com/test" not in ctx.fetched_urls
 
+def test_canonical_url_key_deduplication():
+    k1 = canonical_url_key("https://Example.com/news/2024/?utm_source=ddg#top")
+    k2 = canonical_url_key("https://example.com/news/2024")
+    assert k1 == k2 == "https://example.com/news/2024"
+
+
+def test_rank_search_results_prioritizes_authoritative_sources():
+    results = [
+        {"title": "Forum discussion on bikes", "url": "https://www.quora.com/bikes-2024", "snippet": "user post"},
+        {"title": "2024 Product Lineup", "url": "https://blog.randomagg.com/lineup", "snippet": "overview"},
+        {"title": "Official 2024 Press Release", "url": "https://www.acmevehicles.com/press/2024-launch", "snippet": "official 2024 models"},
+    ]
+    ranked = rank_search_results("Acme Vehicles latest models 2024", results)
+    assert ranked[0]["url"] == "https://www.acmevehicles.com/press/2024-launch"
+    assert ranked[-1]["url"] == "https://www.quora.com/bikes-2024"
+
+
+def test_web_search_parses_ddg_html_and_unwraps_uddg():
+    html_body = """
+    <html><body>
+      <div class="result">
+        <a class="result__a" href="https://duckduckgo.com/l/?uddg=https%3A%2F%2Fdocs.python.org%2F3%2F">Python Docs</a>
+        <a class="result__snippet">Official Python 3 documentation.</a>
+      </div>
+      <div class="result">
+        <a class="result__a" href="https://docs.python.org/3/?utm_source=test">Duplicate Python Docs</a>
+        <a class="result__snippet">Duplicate entry should be deduplicated.</a>
+      </div>
+    </body></html>
+    """
+
+    class FakeDDGResp:
+        status_code = 200
+        text = html_body
+
+    ctx = ToolContext()
+    with patch("tools.HttpClient.get", return_value=FakeDDGResp()):
+        res = ctx.web_search("python documentation", max_results=5)
+
+    assert res["success"] is True
+    assert res["count"] == 1
+    assert res["results"][0]["url"] == "https://docs.python.org/3/"
+    assert "https://docs.python.org/3/" in ctx.discovered_urls
+
+
+def test_web_search_parses_ddg_lite_fallback():
+    lite_html = """
+    <html><body><table>
+      <tr><td><a class="result-link" href="https://arxiv.org/abs/2501.00001">Research Paper</a></td></tr>
+      <tr><td>Recent paper on reasoning models.</td></tr>
+    </table></body></html>
+    """
+
+    class Resp500:
+        status_code = 500
+        text = ""
+
+    class RespLite:
+        status_code = 200
+        text = lite_html
+
+    ctx = ToolContext()
+    with patch("tools.HttpClient.get", side_effect=[Resp500(), RespLite()]):
+        res = ctx.web_search("reasoning models", max_results=5)
+
+    assert res["success"] is True
+    assert res["count"] == 1
+    assert res["results"][0]["url"] == "https://arxiv.org/abs/2501.00001"
+
+
+def test_web_search_reformulates_up_to_3_attempts():
+    ctx = ToolContext()
+    calls = []
+
+    def fake_exec(q, max_results=5):
+        calls.append(q)
+        if len(calls) == 1:
+            return []
+        return [{"title": "LLM Advances", "url": "https://arxiv.org/abs/2501.12345", "snippet": "Overview"}]
+
+    with patch.object(ctx, "_execute_duckduckgo_query", side_effect=fake_exec):
+        res = ctx.web_search("What are the recent developments in LLM?")
+
+    assert res["success"] is True
+    assert res["attempts_used"] == 2
+    assert len(calls) == 2
+
+
+def test_web_search_handles_ddg_block_gracefully():
+    ctx = ToolContext()
+    with patch.object(ctx, "_execute_duckduckgo_query", side_effect=DuckDuckGoBlockedError("HTTP 202 challenge")):
+        res = ctx.web_search("recent developments in LLM")
+    assert res["success"] is False
+    assert res["blocked"] is True
+    assert res["results"] == []
+
+
+def test_fetch_page_deduplicates_and_blocks_redirect_ssrf():
+    class FakePageResp:
+        def __init__(self, url, text):
+            self.url = url
+            self.status_code = 200
+            self.reason_phrase = "OK"
+            self.headers = {"content-type": "text/html"}
+            self.content = text.encode("utf-8")
+            self.text = text
+
+    ctx = ToolContext()
+    with patch("tools.httpx.Client.get", return_value=FakePageResp("https://example.org/news", "<html><title>News</title><body><p>Verified article text.</p></body></html>")):
+        r1 = ctx.fetch_page("https://example.org/news/")
+        r2 = ctx.fetch_page("https://example.org/news?utm_source=ddg")
+
+    assert r1["success"] is True
+    assert r2["success"] is True
+    assert r2.get("deduplicated") is True
+    assert len(ctx.fetched_urls) == 1
+
+    with patch("tools.httpx.Client.get", return_value=FakePageResp("http://127.0.0.1/admin", "<html><body>secret</body></html>")):
+        r_redir = ctx.fetch_page("https://open-redirect.example.org/go")
+
+    assert r_redir["success"] is False
+    assert "Redirect target blocked" in r_redir["error"]
+
+
+@pytest.mark.live
 def test_duckduckgo_web_search_live():
     ctx = ToolContext()
     res = ctx.web_search("What are the recent developments in LLM?", max_results=3)
