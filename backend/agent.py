@@ -18,7 +18,7 @@ You have access to three native tools:
 3. `calculator`: Perform safe arithmetic math calculations (e.g. '25 * 4', '(100 + 50) / 2').
 
 OPERATIONAL RULES:
-- When answering a question requiring external information, first use `web_search` to discover candidate URLs.
+- When answering a question requiring external information, first use `web_search` to discover candidate URLs. Keep `web_search` queries as concise plain keywords (do not use quotes or boolean OR operators).
 - If a search query returns 0 results, do NOT give up. Reformulate your search query with different, more specific or broader keywords, and call `web_search` again.
 - SOURCE PRIORITIZATION: Prefer official manufacturer/company sources, official press releases or product pages, research papers, official documentation, university/research organization pages, and reputable technical or news publications over low-signal forums or aggregators.
 - MULTI-SOURCE VERIFICATION: For questions involving "latest", "newest", "recent", "current", "developments", "launches", "updates", specific years (e.g., 2024, 2025, 2026), or factual claims needing corroboration, do NOT stop after fetching only one page when multiple relevant search results exist. Fetch at least 2 distinct authoritative sources when practical within the 8-step budget and cross-check claims across them.
@@ -74,6 +74,22 @@ def _extract_token_counts(response: Any) -> Tuple[int, int]:
     if e_tokens is None and hasattr(response, "get"):
         e_tokens = response.get("eval_count", 0)
     return int(p_tokens or 0), int(e_tokens or 0)
+
+
+def _extract_tool_arg(fn_args: Any, preferred_keys: Tuple[str, ...]) -> str:
+    """Extracts a string tool argument even if local LLM uses a non-canonical key like 's'."""
+    if isinstance(fn_args, str):
+        return fn_args.strip()
+    if not isinstance(fn_args, dict):
+        return ""
+    for key in preferred_keys:
+        val = fn_args.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    for val in fn_args.values():
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
 
 
 # Tool signature definitions for Ollama Python SDK schema generation
@@ -336,8 +352,8 @@ class CustomReActAgent:
 
                     try:
                         if fn_name == "web_search":
-                            query = fn_args.get("query", "")
-                            max_results = fn_args.get("max_results", settings.MAX_SEARCH_RESULTS)
+                            query = _extract_tool_arg(fn_args, ("query", "q", "search_query", "s"))
+                            max_results = fn_args.get("max_results", settings.MAX_SEARCH_RESULTS) if isinstance(fn_args, dict) else settings.MAX_SEARCH_RESULTS
                             res = tool_ctx.web_search(query=query, max_results=max_results)
                             raw_data = res
 
@@ -382,12 +398,13 @@ class CustomReActAgent:
                                 )
 
                         elif fn_name == "fetch_page":
-                            url = fn_args.get("url", "")
+                            url = _extract_tool_arg(fn_args, ("url", "URL", "link", "href", "page_url", "target", "s"))
                             res = tool_ctx.fetch_page(url=url)
                             raw_data = {"url": res.get("url"), "title": res.get("title"), "length": res.get("length")}
 
                             if res.get("success", False):
-                                summary = f"Page fetched successfully ({res.get('length', 0)} chars): {res.get('title') or url}"
+                                resolved_url = res.get("url", url)
+                                summary = f"Page fetched successfully ({res.get('length', 0)} chars): {res.get('title') or resolved_url}"
                                 next_candidate = self._pick_next_unfetched_url(tool_ctx, prefer_different_domain=True)
                                 if (
                                     multi_source_needed
@@ -426,7 +443,7 @@ class CustomReActAgent:
 
                         elif fn_name == "calculator":
                             used_calculator = True
-                            expr = fn_args.get("expression", "")
+                            expr = _extract_tool_arg(fn_args, ("expression", "expr", "math", "s"))
                             res = tool_ctx.calculator(expression=expr)
                             raw_data = res
 
@@ -463,13 +480,14 @@ class CustomReActAgent:
                             type="error",
                             step=step,
                             error=summary,
-                            message="DuckDuckGo returned an anti-bot verification challenge (HTTP 202). Stopping without unverified claims.",
+                            message="Web search was blocked or returned no usable results. Stopping without unverified claims.",
                         )
                         final_answer = (
-                            "Unable to complete live web research because DuckDuckGo returned an anti-bot verification challenge (HTTP 202).\n\n"
-                            "No webpages were retrieved (0 fetched pages). Under this agent's strict grounding and citation rules "
-                            "(and DuckDuckGo-only search requirement), unverified claims from model memory are withheld rather than presented as sourced research.\n\n"
-                            "Please retry shortly once DuckDuckGo clears the rate-limit/verification challenge for this network."
+                            "Unable to complete live web research because DuckDuckGo returned an anti-bot verification challenge (HTTP 202) "
+                            "and multi-engine fallback returned no usable results.\n\n"
+                            "No webpages were retrieved (0 fetched pages). Under this agent's strict grounding and citation rules, "
+                            "unverified claims from model memory are withheld rather than presented as sourced research.\n\n"
+                            "Please retry shortly once search access clears for this network."
                         )
                         break
 
@@ -554,12 +572,12 @@ class CustomReActAgent:
                 final_answer = final_content
                 break
 
-        # If loop reached max steps without terminating with an answer, synthesize one
+        # If loop reached step/token budget without terminating with an answer, synthesize one
         if not final_answer:
             yield AgentEvent(
                 type="step",
-                step=self.max_steps,
-                message="Research step budget reached. Synthesizing final answer from observations...",
+                step=step_count,
+                message="Research budget reached. Synthesizing final answer from observations...",
             )
             messages.append({"role": "user", "content": SYNTHESIS_PROMPT})
             try:

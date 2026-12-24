@@ -106,6 +106,9 @@ def test_generate_ddg_reformulations():
     # Should include conversational-stripped and expanded variants
     assert any("large language models" in r.lower() or "llm" in r.lower() for r in refs)
 
+    bool_refs = generate_ddg_reformulations('"latest kidney diseases" OR "recent kidney diseases"')
+    assert "latest kidney diseases" in bool_refs
+
 def test_tool_context_calculator():
     ctx = ToolContext()
     res = ctx.calculator("50 + 50")
@@ -204,7 +207,8 @@ def test_web_search_reformulates_up_to_3_attempts():
             return []
         return [{"title": "LLM Advances", "url": "https://arxiv.org/abs/2501.12345", "snippet": "Overview"}]
 
-    with patch.object(ctx, "_execute_duckduckgo_query", side_effect=fake_exec):
+    with patch.object(ctx, "_execute_duckduckgo_query", side_effect=fake_exec), \
+         patch.object(ctx, "_execute_ddgs_multi_fallback", return_value=[]):
         res = ctx.web_search("What are the recent developments in LLM?")
 
     assert res["success"] is True
@@ -212,13 +216,41 @@ def test_web_search_reformulates_up_to_3_attempts():
     assert len(calls) == 2
 
 
+def test_web_search_falls_back_to_ddgs_when_ddg_blocked():
+    ctx = ToolContext()
+    fallback_items = [
+        {"title": "Kidney Disease Research", "url": "https://www.nature.com/subjects/kidney-diseases", "snippet": "Latest research."}
+    ]
+    with patch.object(ctx, "_execute_duckduckgo_query", side_effect=DuckDuckGoBlockedError("HTTP 202 challenge")), \
+         patch.object(ctx, "_execute_ddgs_multi_fallback", return_value=fallback_items):
+        res = ctx.web_search("latest kidney diseases")
+    assert res["success"] is True
+    assert res["used_fallback"] is True
+    assert res["count"] == 1
+    assert "https://www.nature.com/subjects/kidney-diseases" in ctx.discovered_urls
+
+
 def test_web_search_handles_ddg_block_gracefully():
     ctx = ToolContext()
-    with patch.object(ctx, "_execute_duckduckgo_query", side_effect=DuckDuckGoBlockedError("HTTP 202 challenge")):
+    with patch.object(ctx, "_execute_duckduckgo_query", side_effect=DuckDuckGoBlockedError("HTTP 202 challenge")), \
+         patch.object(ctx, "_execute_ddgs_multi_fallback", return_value=[]):
         res = ctx.web_search("recent developments in LLM")
     assert res["success"] is False
     assert res["blocked"] is True
     assert res["results"] == []
+
+
+def test_ddgs_fallback_filters_ad_click_urls():
+    ctx = ToolContext()
+    raw_ddgs = [
+        {"title": "Sponsored Ad", "href": "https://www.bing.com/aclick?ld=xyz", "body": "Ad"},
+        {"title": "Nature Kidney Research", "href": "https://www.nature.com/subjects/kidney-diseases", "body": "Research"},
+    ]
+    with patch("tools.DDGS") as mock_ddgs_cls:
+        mock_ddgs_cls.return_value.text.return_value = raw_ddgs
+        filtered = ctx._execute_ddgs_multi_fallback("latest kidney diseases", max_results=5)
+    assert len(filtered) == 1
+    assert filtered[0]["url"] == "https://www.nature.com/subjects/kidney-diseases"
 
 
 def test_fetch_page_deduplicates_and_blocks_redirect_ssrf():

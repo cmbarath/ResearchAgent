@@ -61,10 +61,16 @@ export const FinalAnswer: React.FC<FinalAnswerProps> = ({
         </div>
 
         <div className="flex items-center gap-2">
-          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-950/60 text-emerald-400 border border-emerald-800/40">
-            <CheckCircle2 className="w-3 h-3" />
-            Verified Complete
-          </span>
+          {finalEvent?.message?.toLowerCase().includes('blocked') ? (
+            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-medium bg-amber-950/60 text-amber-400 border border-amber-800/40">
+              Search Blocked
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-950/60 text-emerald-400 border border-emerald-800/40">
+              <CheckCircle2 className="w-3 h-3" />
+              Verified Complete
+            </span>
+          )}
         </div>
       </div>
 

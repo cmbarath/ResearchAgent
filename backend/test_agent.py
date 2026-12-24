@@ -5,7 +5,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from main import app
-from agent import CustomReActAgent, needs_multi_source_research
+from agent import CustomReActAgent, needs_multi_source_research, _extract_tool_arg
 from tools import ToolContext
 from models import AgentEvent
 
@@ -188,7 +188,13 @@ def test_max_steps_8_enforced_with_synthesis():
     final_ev = next(e for e in events if e.type == "final")
     assert final_ev.step == 8
     assert "Synthesized answer" in (final_ev.final_answer or "")
-    assert any("Research step budget reached" in (e.message or "") for e in events)
+    assert any("Research budget reached" in (e.message or "") for e in events)
+
+
+def test_extract_tool_arg_handles_alternate_keys():
+    assert _extract_tool_arg({"s": "https://www.nature.com/subjects/kidney-diseases"}, ("url", "s")) == "https://www.nature.com/subjects/kidney-diseases"
+    assert _extract_tool_arg({"target_url": "https://example.org/test"}, ("url", "s")) == "https://example.org/test"
+    assert _extract_tool_arg({"query": "latest kidney diseases"}, ("query", "q")) == "latest kidney diseases"
 
 
 def test_search_blocked_stops_without_hallucinated_answer():

@@ -8,6 +8,7 @@ from urllib.parse import urlparse
 
 import httpx
 from bs4 import BeautifulSoup
+from ddgs import DDGS
 from ddgs.http_client import HttpClient
 
 from config import settings
@@ -225,14 +226,17 @@ def generate_ddg_reformulations(query: str) -> List[str]:
     """Generates up to 3 bounded search queries for zero/weak search results."""
     candidates = [query.strip()]
 
-    # Attempt 2: Strip conversational filler and punctuation
+    # Attempt 2: Strip quotes, boolean OR alternatives, conversational filler, and punctuation
+    cleaned = query.strip()
+    if re.search(r"\s+OR\s+", cleaned):
+        cleaned = re.split(r"\s+OR\s+", cleaned, maxsplit=1)[0]
     cleaned = re.sub(
         r"^(what\s+are\s+the|what\s+is\s+the|tell\s+me\s+about|find\s+|search\s+for|can\s+you\s+explain|give\s+me)\s+",
         "",
-        query,
+        cleaned,
         flags=re.IGNORECASE,
     )
-    cleaned = re.sub(r"[?!.,;:]", " ", cleaned)
+    cleaned = re.sub(r"[\"'`?!.,;:]", " ", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
 
     if cleaned and cleaned.lower() != query.strip().lower() and cleaned not in candidates:
@@ -440,10 +444,45 @@ class ToolContext:
         ranked = rank_search_results(query, results)
         return ranked[:max_results]
 
+    def _execute_ddgs_multi_fallback(self, query: str, max_results: int = 5) -> List[Dict[str, str]]:
+        """Executes search via ddgs multi-engine fallback (no API key required)."""
+        raw_items = DDGS(timeout=10).text(
+            query,
+            max_results=max(max_results, 8),
+            backend="auto",
+        )
+        results: List[Dict[str, str]] = []
+        seen_keys: Set[str] = set()
+
+        for item in raw_items or []:
+            if not isinstance(item, dict):
+                continue
+            title = str(item.get("title") or "").strip()
+            url = normalize_url(str(item.get("href") or item.get("url") or ""))
+            snippet = str(item.get("body") or item.get("snippet") or "").strip()
+
+            if not url or not url.startswith(("http://", "https://")):
+                continue
+            url_l = url.lower()
+            if any(ad in url_l for ad in ("duckduckgo.com", "bing.com/aclick", "googleadservices.com", "doubleclick.net", "adservice.google.")):
+                continue
+            key = canonical_url_key(url)
+            if not key or key in seen_keys:
+                continue
+            if not title:
+                continue
+
+            seen_keys.add(key)
+            results.append({"title": title, "url": url, "snippet": snippet})
+
+        ranked = rank_search_results(query, results)
+        return ranked[:max_results]
+
     def web_search(self, query: str, max_results: int = 5) -> Dict[str, Any]:
-        """Search the web for relevant information using DuckDuckGo only.
+        """Search the web for relevant information using DuckDuckGo first, with ddgs multi-engine fallback.
         
-        If initial search yields 0 results, performs bounded query reformulation (max 3 attempts).
+        If DuckDuckGo returns HTTP 202/anti-bot gate or 0 results, performs bounded query reformulation
+        and automatically falls back to ddgs multi-engine backends (max 3 attempts total).
         
         Args:
             query: The search keywords or research question.
@@ -463,12 +502,29 @@ class ToolContext:
         structured_results: List[Dict[str, str]] = []
         effective_query = query
         attempts_used = 0
+        ddg_blocked = False
+        used_fallback = False
 
         try:
             for attempt, q_variant in enumerate(reformulations, 1):
                 attempts_used = attempt
                 effective_query = q_variant
-                raw_results = self._execute_duckduckgo_query(q_variant, max_results=max_results)
+                raw_results: List[Dict[str, str]] = []
+
+                if not ddg_blocked:
+                    try:
+                        raw_results = self._execute_duckduckgo_query(q_variant, max_results=max_results)
+                    except DuckDuckGoBlockedError:
+                        ddg_blocked = True
+                        raw_results = []
+
+                if not raw_results:
+                    try:
+                        raw_results = self._execute_ddgs_multi_fallback(q_variant, max_results=max_results)
+                        if raw_results:
+                            used_fallback = True
+                    except Exception:
+                        raw_results = []
 
                 if raw_results:
                     structured_results = raw_results
@@ -487,35 +543,56 @@ class ToolContext:
                 }
 
             if structured_results:
-                if attempts_used > 1:
+                if used_fallback and ddg_blocked:
+                    summary = (
+                        f"DuckDuckGo was temporarily gated (HTTP 202); ddgs multi-engine fallback found "
+                        f"{len(structured_results)} relevant results for '{effective_query}'."
+                    )
+                elif used_fallback:
+                    summary = (
+                        f"ddgs multi-engine fallback found {len(structured_results)} relevant results "
+                        f"for '{effective_query}' (attempt {attempts_used}/3)."
+                    )
+                elif attempts_used > 1:
                     summary = f"DuckDuckGo found {len(structured_results)} results after reformulating to '{effective_query}' (attempt {attempts_used}/3)."
                 else:
                     summary = f"DuckDuckGo found {len(structured_results)} relevant search results for '{query}'."
-            else:
-                summary = f"DuckDuckGo search returned 0 useful results after {attempts_used} attempts for '{query}'."
+
+                return {
+                    "success": True,
+                    "query": query,
+                    "effective_query": effective_query,
+                    "attempts_used": attempts_used,
+                    "used_fallback": used_fallback,
+                    "count": len(structured_results),
+                    "summary": summary,
+                    "results": structured_results,
+                }
+
+            if ddg_blocked:
+                return {
+                    "success": False,
+                    "blocked": True,
+                    "query": query,
+                    "error": "DuckDuckGo returned an anti-bot verification challenge and multi-engine fallback returned no usable results.",
+                    "results": [],
+                }
 
             return {
                 "success": True,
                 "query": query,
                 "effective_query": effective_query,
                 "attempts_used": attempts_used,
-                "count": len(structured_results),
-                "summary": summary,
-                "results": structured_results,
-            }
-        except DuckDuckGoBlockedError as e:
-            return {
-                "success": False,
-                "blocked": True,
-                "query": query,
-                "error": str(e),
+                "used_fallback": False,
+                "count": 0,
+                "summary": f"Web search returned 0 useful results after {attempts_used} attempts for '{query}'.",
                 "results": [],
             }
         except Exception as e:
             return {
                 "success": False,
                 "query": query,
-                "error": f"DuckDuckGo search execution failed: {str(e)}",
+                "error": f"Web search execution failed: {str(e)}",
                 "results": [],
             }
 
